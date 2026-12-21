@@ -114,6 +114,19 @@ poll 1 1
 expect "already muted by hand: stays muted afterwards" "$(desired)" "none"
 poll 1 0
 
+# a mute that was requested but never confirmed must still be reverted
+poll 1 0
+hex dictation start >/dev/null
+sleep 1.5
+poll 1 0
+expect "unconfirmed mute while dictating" "$(desired)" "muted"
+hex dictation cancel >/dev/null
+sleep 1.5
+poll 1 1
+expect "unconfirmed mute at the end: ask to unmute anyway" "$(desired)" "unmuted"
+poll 1 0
+expect "unconfirmed mute settled" "$(desired)" "none"
+
 hex dictation start >/dev/null
 sleep 1.5
 poll 0 ""

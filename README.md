@@ -31,12 +31,16 @@ Hex (dictation)                    hex-meet-mute                    Firefox
    served on `127.0.0.1:8799` behind a token. Tailing the file instead of
    running `hex logs --follow` matters: the CLI buffers the same lines for
    ~235 ms, the file shows them within ~15 ms.
-2. The **Firefox add-on** polls that endpoint every 100 ms from a background
-   page. A content script on `meet.google.com` reads the real state of the
-   microphone button (`data-is-muted` plus the localized `aria-label`) and
-   clicks it only when the state has to change. Every command is answered with
-   the freshly read state, so the add-on never acts on a cached value, and an
-   already-open Meet tab gets the content script injected without a reload.
+2. The **Firefox add-on** keeps one request open against that endpoint (a long
+   poll: the helper answers the moment the desired state changes, or after
+   ~700 ms). There are no timers in the add-on on purpose — Firefox throttles
+   them to about a second in background pages, and a throttled poll is a second
+   of leaked audio. Before each poll the add-on asks its content script on
+   `meet.google.com` for the live microphone state (`data-is-muted` plus the
+   localized `aria-label`), so the helper always reconciles against the DOM and
+   never against a cache, and the button is clicked only when the state has to
+   change. An already-open Meet tab gets the content script injected without a
+   reload.
 
 State machine:
 
@@ -54,6 +58,8 @@ Safety nets:
 - Unknown state is never changed: the helper mutes only what it saw open, and
   unmutes only what it muted. A microphone button whose state cannot be read is
   never clicked, and it is logged as an add-on diagnostic instead.
+- A mute that was requested but never confirmed is reverted when the dictation
+  ends: a click that landed late still muted the call.
 
 ## Requirements
 
@@ -183,10 +189,11 @@ Logs: `~/Library/Application Support/hex-meet-mute/helper.log`.
   button, so it depends on Meet's DOM (`data-is-muted` and the localized
   `aria-label`). If Google changes it, update `findMicButton` in
   `extension/meet.js`.
-- The helper is event-driven, so the first ~100–200 ms of a dictation can still
-  reach the call before Meet is muted. Measured: the helper requests the mute
-  53 ms after `hex dictation start` returns; the rest is the add-on's poll
-  interval, the click and Meet's own response.
+- The helper is event-driven, so the first ~100–400 ms of a dictation can still
+  reach the call before Meet is muted. Measured: the helper asks for the mute
+  ~45 ms after `hex dictation start`; the rest is the long poll waking up, the
+  click and Meet updating its button (0.1–0.4 s end to end, sometimes slower
+  when Meet itself takes longer to apply the change).
 - Hex does not expose a "dictation started" hook, so the helper tails Hex's live
   log file. If Hex changes that format, the watcher in `rust/src/watcher.rs`
   needs updating.

@@ -27,6 +27,39 @@ fn parse_query(query: &str) -> HashMap<String, String> {
     params
 }
 
+/// `URLSearchParams` percent-encodes values; make diagnostics readable in the log.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = &value[index + 1..index + 3];
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte as char);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        out.push('%');
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte as char);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
 fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
@@ -39,7 +72,7 @@ fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &str) {
 /// Handles one request per connection: the Firefox add-on polls every 120 ms and
 /// the browser opens a fresh connection each time (`Connection: close`).
 pub fn handle_connection(mut stream: TcpStream, state: &State, token: &str) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut buffer = [0u8; 4096];
     let read = match stream.read(&mut buffer) {
@@ -66,11 +99,10 @@ pub fn handle_connection(mut stream: TcpStream, state: &State, token: &str) {
                 Some("0") => Some(false),
                 _ => None,
             };
-            state.note(in_call, muted);
             if let Some(diag) = params.get("diag") {
-                state.diag(diag);
+                state.diag(&percent_decode(diag));
             }
-            let desired = state.report(in_call, muted);
+            let desired = state.poll(in_call, muted);
             respond(&mut stream, 200, "OK", &json!({ "desired": desired }).to_string());
         }
         _ => respond(&mut stream, 404, "Not Found", &json!({"error": "not found"}).to_string()),

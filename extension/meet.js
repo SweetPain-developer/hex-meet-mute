@@ -10,6 +10,8 @@
   const MIC = /micr[oó]fono|microphone/i;
   const CAM = /c[áa]mara|camera|videocall/i;
   let lastReport = 0;
+  let lastClick = 0;
+  let lastClickWant = null;
 
   function labelOf(el) {
     return [
@@ -85,15 +87,19 @@
   function enforce(want) {
     const before = readState();
     if (!before.inCall || before.muted === null) return before;
-    if (before.muted !== want) {
-      const button = findMicButton();
-      if (button) {
-        clickButton(button);
-        report();
-        return readState();
-      }
+    if (before.muted === want) return before;
+    const button = findMicButton();
+    if (!button) return Object.assign({}, before, { diag: `no microphone button for ${want}` });
+    if (lastClickWant === want && Date.now() - lastClick < 1500) {
+      return Object.assign({}, before, {
+        diag: `click for ${want} had no effect (still muted=${before.muted})`,
+      });
     }
-    return before;
+    lastClick = Date.now();
+    lastClickWant = want;
+    clickButton(button);
+    report();
+    return readState();
   }
 
   browser.runtime.onMessage.addListener(function (message) {

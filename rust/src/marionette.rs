@@ -113,6 +113,13 @@ impl Marionette {
         Ok(())
     }
 
+    /// Removes an installed add-on; a temporary add-on with the same id and
+    /// version would otherwise keep running the previous code.
+    pub fn addon_uninstall(&mut self, id: &str) -> Result<(), String> {
+        self.request("Addon:Uninstall", json!({ "id": id }))?;
+        Ok(())
+    }
+
     pub fn addon_install(&mut self, path: &Path, temporary: bool) -> Result<String, String> {
         let absolute = std::fs::canonicalize(path)
             .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;

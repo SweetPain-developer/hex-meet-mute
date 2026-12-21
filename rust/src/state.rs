@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Inner {
     dictating: bool,
+    dictation_saw_open: bool,
     desired: Desired,
     desired_since_ms: Option<u64>,
     muted_by_us: bool,
@@ -55,10 +56,15 @@ struct Inner {
     ext_in_call: bool,
     ext_seen_ms: Option<u64>,
     last_diag: Option<(String, u64)>,
+    last_action_ms: u64,
 }
+
+const ACTION_PACE_MS: u64 = 250;
+const POLL_HOLD_MS: u64 = 700;
 
 pub struct State {
     inner: Mutex<Inner>,
+    changed: Condvar,
     state_path: PathBuf,
     log_path: PathBuf,
     recovering: AtomicBool,
@@ -73,6 +79,7 @@ impl State {
 
         let mut inner = Inner {
             dictating: false,
+            dictation_saw_open: false,
             desired: Desired::None,
             desired_since_ms: None,
             muted_by_us: false,
@@ -80,6 +87,7 @@ impl State {
             ext_in_call: false,
             ext_seen_ms: None,
             last_diag: None,
+            last_action_ms: 0,
         };
 
         if let Ok(text) = fs::read_to_string(&state_path) {
@@ -95,6 +103,7 @@ impl State {
         let recovering = inner.muted_by_us;
         let state = State {
             inner: Mutex::new(inner),
+            changed: Condvar::new(),
             state_path,
             log_path,
             recovering: AtomicBool::new(recovering),
@@ -134,35 +143,97 @@ impl State {
         }
     }
 
-    /// Records what the extension reports and returns the desired state.
-    pub fn report(&self, in_call: bool, muted: Option<bool>) -> &'static str {
+    /// One poll from the add-on: records its live state, reconciles the desired
+    /// state and either answers at once (there is something to do) or holds the
+    /// request until the desired state changes or the hold expires. Holding the
+    /// request is what removes the need for timers in the add-on: Firefox
+    /// throttles them in background pages.
+    pub fn poll(&self, in_call: bool, muted: Option<bool>) -> &'static str {
+        let deadline = now_ms() + POLL_HOLD_MS;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.ext_in_call = in_call;
         inner.ext_seen_ms = Some(now_ms());
-        if in_call {
-            if let Some(muted) = muted {
-                if inner.desired == Desired::Muted && muted && !inner.muted_by_us {
+        inner.ext_muted = if in_call { muted } else { None };
+        self.reconcile(&mut inner);
+
+        loop {
+            let now = now_ms();
+            if !self.action_needed(&inner) {
+                if now >= deadline {
+                    return if inner.ext_in_call {
+                        inner.desired.as_str()
+                    } else {
+                        Desired::None.as_str()
+                    };
+                }
+                let (guard, timeout) = self
+                    .changed
+                    .wait_timeout(inner, std::time::Duration::from_millis((deadline - now).min(120)))
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
+                if !timeout.timed_out() {
+                    self.reconcile(&mut inner);
+                }
+                continue;
+            }
+            // Something to do: pace retries so a click that Meet has not applied
+            // yet can never turn into a hot loop.
+            if now < inner.last_action_ms + ACTION_PACE_MS {
+                let wait = inner.last_action_ms + ACTION_PACE_MS - now;
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout(inner, std::time::Duration::from_millis(wait.min(120)))
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
+                continue;
+            }
+            inner.last_action_ms = now;
+            let answer = inner.desired.as_str();
+            return answer;
+        }
+    }
+
+    fn action_needed(&self, inner: &Inner) -> bool {
+        if !inner.ext_in_call {
+            return false;
+        }
+        match inner.desired {
+            Desired::Muted => inner.ext_muted == Some(false),
+            Desired::Unmuted => inner.ext_muted == Some(true),
+            Desired::None => false,
+        }
+    }
+
+    /// Only a mute we saw open and then muted is ours to undo, so a microphone
+    /// muted by hand is never unmuted by us.
+    fn reconcile(&self, inner: &mut Inner) {
+        if !inner.ext_in_call {
+            return;
+        }
+        let muted = inner.ext_muted;
+        if inner.dictating && muted == Some(false) {
+            inner.dictation_saw_open = true;
+        }
+        match (inner.desired, muted) {
+            (Desired::Muted, Some(true)) => {
+                if inner.dictation_saw_open && !inner.muted_by_us {
                     inner.muted_by_us = true;
                     self.persist(true);
-                    drop(inner);
                     self.log("Meet microphone muted");
-                    return Desired::Muted.as_str();
-                }
-                if inner.desired == Desired::Unmuted && !muted {
-                    inner.muted_by_us = false;
-                    self.persist(false);
+                } else if !inner.dictation_saw_open {
                     inner.desired = Desired::None;
                     inner.desired_since_ms = None;
-                    drop(inner);
-                    self.log("Meet microphone restored");
-                    return Desired::None.as_str();
+                    self.log("microphone already muted; leaving it alone");
                 }
             }
-        }
-        if in_call {
-            inner.desired.as_str()
-        } else {
-            Desired::None.as_str()
+            (Desired::Unmuted, Some(false)) => {
+                inner.muted_by_us = false;
+                self.persist(false);
+                inner.desired = Desired::None;
+                inner.desired_since_ms = None;
+                self.log("Meet microphone restored");
+            }
+            _ => {}
         }
     }
 
@@ -172,24 +243,17 @@ impl State {
             return;
         }
         inner.dictating = true;
-        let next = match (inner.desired, inner.ext_muted) {
-            (Desired::Unmuted, _) => Desired::Muted,
-            (_, Some(false)) => Desired::Muted,
-            _ => Desired::None,
-        };
-        if next != inner.desired {
-            inner.desired = next;
-            inner.desired_since_ms = Some(now_ms());
-        }
+        inner.dictation_saw_open = false;
+        inner.desired = Desired::Muted;
+        inner.desired_since_ms = Some(now_ms());
         let lag = event_lag_ms.map(|ms| format!(", event lag {ms}ms")).unwrap_or_default();
         let line = format!(
-            "dictation started; desired={} (extension says muted={:?}{})",
-            inner.desired.as_str(),
-            inner.ext_muted,
-            lag
+            "dictation started; desired=muted (last reported muted={:?}{})",
+            inner.ext_muted, lag
         );
         drop(inner);
         self.log(&line);
+        self.changed.notify_all();
     }
 
     pub fn end_dictation(&self) {
@@ -198,7 +262,9 @@ impl State {
             return;
         }
         inner.dictating = false;
-        let next = if inner.muted_by_us {
+        // A click that landed after the dictation ended still muted the call, so
+        // a mute we requested while seeing the microphone open is reverted too.
+        let next = if inner.muted_by_us || (inner.desired == Desired::Muted && inner.dictation_saw_open) {
             Desired::Unmuted
         } else {
             Desired::None
@@ -210,6 +276,7 @@ impl State {
         let line = format!("dictation ended; desired={}", inner.desired.as_str());
         drop(inner);
         self.log(&line);
+        self.changed.notify_all();
     }
 
     /// Logs a short note from the add-on (e.g. a microphone button whose state
@@ -227,12 +294,6 @@ impl State {
             drop(inner);
             self.log(&format!("add-on diag: {clean}"));
         }
-    }
-
-    pub fn note(&self, in_call: bool, muted: Option<bool>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ext_muted = if in_call { muted } else { None };
-        inner.ext_in_call = in_call;
     }
 
     pub fn snapshot(&self) -> Value {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Hex Meet Mute",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "Mutes the Google Meet microphone while Hex dictates, and restores it afterwards.",
   "browser_specific_settings": {
     "gecko": {

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const ADDON_ID: &str = "hex-meet-mute@example.invalid";
 const DEFAULT_PORT: u16 = 8799;
 const DEFAULT_MARIONETTE_PORT: u16 = 2828;
 const FIREFOX_APP: &str = "/Applications/Firefox.app";
@@ -122,9 +123,15 @@ fn serve(args: &[String]) -> i32 {
     };
     state.log(&format!("listening on 127.0.0.1:{port}"));
 
+    // One thread per connection: a browser that opens an idle socket (preconnect,
+    // closed tab) must never delay the poll that carries the mute.
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => http::handle_connection(stream, &state, &token),
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                let token = token.clone();
+                thread::spawn(move || http::handle_connection(stream, &state, &token));
+            }
             Err(error) => {
                 state.log(&format!("connection failed: {error}"));
             }
@@ -135,6 +142,15 @@ fn serve(args: &[String]) -> i32 {
 }
 
 fn install_over_marionette(port: u16, xpi: &std::path::Path, permanent: bool) -> Result<(), String> {
+    // Reinstalling over a temporary add-on with the same id and version leaves
+    // the old code running, so any previous copy is removed first. Removing it
+    // can reset the connection, hence its own client.
+    if let Ok(mut previous) = Marionette::connect(port, Duration::from_secs(5)) {
+        if previous.new_session().is_ok() && previous.addon_uninstall(ADDON_ID).is_ok() {
+            println!("removed the previous copy of {ADDON_ID}");
+        }
+    }
+
     let mut client = Marionette::connect(port, Duration::from_secs(20))?;
     client.new_session()?;
 
