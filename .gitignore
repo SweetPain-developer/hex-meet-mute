@@ -1,0 +1,8 @@
+# local secrets and build output
+extension/config.js
+hex-meet-mute.xpi
+bin/
+rust/target/
+
+# macOS
+.DS_Store

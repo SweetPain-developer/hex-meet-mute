@@ -1,0 +1,13 @@
+[package]
+name = "hex-meet-mute"
+version = "1.0.0"
+edition = "2021"
+description = "Mutes the Google Meet microphone while Hex dictates"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+strip = true
