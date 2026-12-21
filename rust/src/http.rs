@@ -67,6 +67,9 @@ pub fn handle_connection(mut stream: TcpStream, state: &State, token: &str) {
                 _ => None,
             };
             state.note(in_call, muted);
+            if let Some(diag) = params.get("diag") {
+                state.diag(diag);
+            }
             let desired = state.report(in_call, muted);
             respond(&mut stream, 200, "OK", &json!({ "desired": desired }).to_string());
         }

@@ -1,11 +1,15 @@
-/* hex-meet-mute content script for meet.google.com: reads the microphone
-   button state and clicks it when the background page asks. */
+/* hex-meet-mute content script for meet.google.com: reads the live microphone
+   button state and clicks it when the background page asks. Every command is
+   answered with the freshly read state, so the background never acts on a
+   cached value. */
 (function () {
   "use strict";
+  if (window.__hexMeetMuteLoaded) return;
+  window.__hexMeetMuteLoaded = true;
 
   const MIC = /micr[oó]fono|microphone/i;
   const CAM = /c[áa]mara|camera|videocall/i;
-  let lastKey = "";
+  let lastReport = 0;
 
   function labelOf(el) {
     return [
@@ -36,7 +40,10 @@
 
   function readState() {
     const button = findMicButton();
-    if (!button) return { inCall: false, muted: null };
+    if (!button) {
+      const inCall = /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(location.pathname);
+      return { inCall: inCall, muted: null, diag: inCall ? "call without a microphone button" : "" };
+    }
     const attr = button.getAttribute("data-is-muted");
     let muted = null;
     if (attr === "true") muted = true;
@@ -46,16 +53,14 @@
       if (/(^|\W)(activar|turn on|unmute)\b/.test(label)) muted = true;
       else if (/(^|\W)(desactivar|turn off|mute)\b/.test(label)) muted = false;
     }
-    return { inCall: true, muted: muted };
+    const diag = muted === null ? `unreadable microphone button: ${labelOf(button).slice(0, 80)}` : "";
+    return { inCall: true, muted: muted, diag: diag };
   }
 
-  function report(force) {
-    const state = readState();
-    const key = `${state.inCall}|${state.muted}`;
-    if (!force && key === lastKey) return;
-    lastKey = key;
+  function report() {
+    lastReport = Date.now();
     try {
-      browser.runtime.sendMessage(Object.assign({ type: "state" }, state));
+      browser.runtime.sendMessage(Object.assign({ type: "state" }, readState()));
     } catch (error) {
       /* extension reloading */
     }
@@ -74,37 +79,36 @@
     button.click();
   }
 
-  function apply(want) {
-    const state = readState();
-    if (!state.inCall) {
-      report(true);
-      return;
-    }
-    const wrong = (want === "muted" && state.muted !== true) || (want === "unmuted" && state.muted !== false);
-    if (wrong) {
+  /// Enforces one state and answers with the state read right after the click.
+  /// An unreadable button is never clicked: without knowing the current state a
+  /// click could unmute a muted call, so it is reported as a diagnostic instead.
+  function enforce(want) {
+    const before = readState();
+    if (!before.inCall || before.muted === null) return before;
+    if (before.muted !== want) {
       const button = findMicButton();
-      if (button) clickButton(button);
+      if (button) {
+        clickButton(button);
+        report();
+        return readState();
+      }
     }
-    report(true);
-    setTimeout(function () { report(true); }, 350);
-    setTimeout(function () { report(true); }, 900);
+    return before;
   }
 
   browser.runtime.onMessage.addListener(function (message) {
     if (!message || !message.cmd) return undefined;
-    if (message.cmd === "mute") apply("muted");
-    else if (message.cmd === "unmute") apply("unmuted");
-    else if (message.cmd === "state") report(true);
-    return undefined;
+    if (message.cmd === "mute") return enforce(true);
+    if (message.cmd === "unmute") return enforce(false);
+    return readState();
   });
 
-  let pending = null;
+  // Meet updates the button in place; report out-of-band changes (someone
+  // muting by hand) without depending on timers, which Firefox throttles in
+  // background tabs.
   const observer = new MutationObserver(function () {
-    if (pending) return;
-    pending = setTimeout(function () {
-      pending = null;
-      report(false);
-    }, 300);
+    if (Date.now() - lastReport < 400) return;
+    report();
   });
   observer.observe(document.documentElement, {
     subtree: true,
@@ -113,6 +117,6 @@
     attributeFilter: ["data-is-muted", "aria-label"],
   });
 
-  report(true);
-  setInterval(function () { report(true); }, 3000);
+  report();
+  setInterval(report, 3000);
 })();

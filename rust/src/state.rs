@@ -49,10 +49,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct Inner {
     dictating: bool,
     desired: Desired,
+    desired_since_ms: Option<u64>,
     muted_by_us: bool,
     ext_muted: Option<bool>,
     ext_in_call: bool,
     ext_seen_ms: Option<u64>,
+    last_diag: Option<(String, u64)>,
 }
 
 pub struct State {
@@ -72,10 +74,12 @@ impl State {
         let mut inner = Inner {
             dictating: false,
             desired: Desired::None,
+            desired_since_ms: None,
             muted_by_us: false,
             ext_muted: None,
             ext_in_call: false,
             ext_seen_ms: None,
+            last_diag: None,
         };
 
         if let Ok(text) = fs::read_to_string(&state_path) {
@@ -83,6 +87,7 @@ impl State {
                 if value.get("muted_by_us").and_then(Value::as_bool) == Some(true) {
                     inner.muted_by_us = true;
                     inner.desired = Desired::Unmuted;
+                    inner.desired_since_ms = Some(now_ms());
                 }
             }
         }
@@ -105,7 +110,7 @@ impl State {
     }
 
     pub fn log(&self, message: &str) {
-        let line = format!("{} {}\n", Local::now().format("%Y-%m-%d %H:%M:%S"), message);
+        let line = format!("{} {}\n", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), message);
         if let Some(parent) = self.log_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -147,6 +152,7 @@ impl State {
                     inner.muted_by_us = false;
                     self.persist(false);
                     inner.desired = Desired::None;
+                    inner.desired_since_ms = None;
                     drop(inner);
                     self.log("Meet microphone restored");
                     return Desired::None.as_str();
@@ -160,21 +166,27 @@ impl State {
         }
     }
 
-    pub fn start_dictation(&self) {
+    pub fn start_dictation(&self, event_lag_ms: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.dictating {
             return;
         }
         inner.dictating = true;
-        inner.desired = match (inner.desired, inner.ext_muted) {
+        let next = match (inner.desired, inner.ext_muted) {
             (Desired::Unmuted, _) => Desired::Muted,
             (_, Some(false)) => Desired::Muted,
             _ => Desired::None,
         };
+        if next != inner.desired {
+            inner.desired = next;
+            inner.desired_since_ms = Some(now_ms());
+        }
+        let lag = event_lag_ms.map(|ms| format!(", event lag {ms}ms")).unwrap_or_default();
         let line = format!(
-            "dictation started; desired={} (extension says muted={:?})",
+            "dictation started; desired={} (extension says muted={:?}{})",
             inner.desired.as_str(),
-            inner.ext_muted
+            inner.ext_muted,
+            lag
         );
         drop(inner);
         self.log(&line);
@@ -186,14 +198,35 @@ impl State {
             return;
         }
         inner.dictating = false;
-        inner.desired = if inner.muted_by_us {
+        let next = if inner.muted_by_us {
             Desired::Unmuted
         } else {
             Desired::None
         };
+        if next != inner.desired {
+            inner.desired = next;
+            inner.desired_since_ms = if next == Desired::None { None } else { Some(now_ms()) };
+        }
         let line = format!("dictation ended; desired={}", inner.desired.as_str());
         drop(inner);
         self.log(&line);
+    }
+
+    /// Logs a short note from the add-on (e.g. a microphone button whose state
+    /// could not be read), at most once every five seconds per distinct text.
+    pub fn diag(&self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+        if clean.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = now_ms();
+        let repeat = matches!(&inner.last_diag, Some((last, at)) if last == &clean && stamp.saturating_sub(*at) < 5_000);
+        if !repeat {
+            inner.last_diag = Some((clean.clone(), stamp));
+            drop(inner);
+            self.log(&format!("add-on diag: {clean}"));
+        }
     }
 
     pub fn note(&self, in_call: bool, muted: Option<bool>) {
@@ -207,6 +240,7 @@ impl State {
         let seen_ago = inner
             .ext_seen_ms
             .map(|seen| ((now_ms().saturating_sub(seen)) as f64 / 1000.0 * 10.0).round() / 10.0);
+        let pending_ms = inner.desired_since_ms.map(|since| now_ms().saturating_sub(since));
         json!({
             "dictating": inner.dictating,
             "desired": inner.desired.as_str(),
@@ -214,6 +248,7 @@ impl State {
             "ext_muted": inner.ext_muted,
             "ext_in_call": inner.ext_in_call,
             "ext_seen_seconds_ago": seen_ago,
+            "pending_ms": pending_ms,
         })
     }
 }

@@ -25,13 +25,18 @@ Hex (dictation)                    hex-meet-mute                    Firefox
                                                    reads button[data-is-muted] and clicks it
 ```
 
-1. **`hex-meet-mute serve`** (Rust, kept alive by a launchd user agent) follows
-   Hex's live event stream and turns dictation events into one *desired*
-   microphone state, served on `127.0.0.1:8799` behind a token.
-2. The **Firefox add-on** polls that endpoint every 120 ms from a background
+1. **`hex-meet-mute serve`** (Rust, kept alive by a launchd user agent) tails
+   Hex's live log (`~/Library/Application Support/hex/logs/live.ndjson`, read
+   every 15 ms) and turns dictation events into one *desired* microphone state,
+   served on `127.0.0.1:8799` behind a token. Tailing the file instead of
+   running `hex logs --follow` matters: the CLI buffers the same lines for
+   ~235 ms, the file shows them within ~15 ms.
+2. The **Firefox add-on** polls that endpoint every 100 ms from a background
    page. A content script on `meet.google.com` reads the real state of the
    microphone button (`data-is-muted` plus the localized `aria-label`) and
-   clicks it only when the state has to change.
+   clicks it only when the state has to change. Every command is answered with
+   the freshly read state, so the add-on never acts on a cached value, and an
+   already-open Meet tab gets the content script injected without a reload.
 
 State machine:
 
@@ -47,7 +52,8 @@ Safety nets:
 - The helper persists `muted_by_us`; if it restarts it asks the add-on to unmute.
 - The add-on unmutes by itself if the helper stops answering for 4 seconds.
 - Unknown state is never changed: the helper mutes only what it saw open, and
-  unmutes only what it muted.
+  unmutes only what it muted. A microphone button whose state cannot be read is
+  never clicked, and it is logged as an add-on diagnostic instead.
 
 ## Requirements
 
@@ -95,7 +101,8 @@ launch closes it and drops the add-on.
 (`npx web-ext sign --channel=unlisted` with an AMO API key and secret) and open
 the signed XPI. Then the launcher and the Marionette port are no longer needed.
 
-Reloading the Meet tab matters: the content script is only injected on page load.
+A tab that was already open gets the content script injected on the first
+poll, so no reload is needed (a manual reload never hurts).
 
 ## Use
 
@@ -111,7 +118,8 @@ curl -s "http://127.0.0.1:8799/health?token=$(cat ~/Library/Application\ Support
 ```
 
 `ext_seen_seconds_ago` near `0` means the add-on is loaded and talking;
-`ext_in_call` turns true once a Meet tab reports the microphone button.
+`ext_in_call` turns true once a Meet tab reports the microphone button;
+`pending_ms` shows how long a mute or unmute has been waiting for confirmation.
 
 ## Subcommands
 
@@ -150,7 +158,10 @@ Logs: `~/Library/Application Support/hex-meet-mute/helper.log`.
 | Symptom | Check |
 | --- | --- |
 | `ext_seen_seconds_ago` grows | The add-on is not loaded: reload the Meet tab, or rerun `./start-firefox.sh` |
-| `ext_in_call: false` with a call open | Meet's UI did not expose the microphone button yet (lobby/in-call only), or the tab was open before the add-on loaded |
+| `ext_in_call: false` with a call open | Meet's UI did not expose the microphone button yet (lobby/in-call only) |
+| `add-on diag: call without a microphone button` | Meet is in a layout without the button (e.g. after a UI change); `findMicButton` in `extension/meet.js` needs updating |
+| `add-on diag: unreadable microphone button: ...` | The button was found but neither `data-is-muted` nor its label gave a state; the label text is logged so the selector can be fixed |
+| `pending_ms` in `/health` above ~500 | The add-on is not confirming the change; check that Firefox is running with the add-on loaded |
 | Nothing happens when dictating | `tail -f ~/Library/Application Support/hex-meet-mute/helper.log`; the agent must log `following /opt/homebrew/bin/hex logs` |
 | `ssh: REMOTE HOST IDENTIFICATION HAS CHANGED` | Unrelated to this tool: your `known_hosts` holds GitHub's retired RSA host key |
 | `ERROR_SIGNEDSTATE_REQUIRED` with `--permanent` | Expected: Firefox release requires signed add-ons. Use a temporary install |
@@ -172,11 +183,13 @@ Logs: `~/Library/Application Support/hex-meet-mute/helper.log`.
   button, so it depends on Meet's DOM (`data-is-muted` and the localized
   `aria-label`). If Google changes it, update `findMicButton` in
   `extension/meet.js`.
-- The helper is event-driven, so the first ~100–150 ms of a dictation can still
-  reach the call before Meet is muted.
-- Hex does not expose a "dictation started" hook, so the helper reads the same
-  event log the CLI does (`hex logs --follow`). If Hex changes that format, the
-  watcher in `rust/src/watcher.rs` needs updating.
+- The helper is event-driven, so the first ~100–200 ms of a dictation can still
+  reach the call before Meet is muted. Measured: the helper requests the mute
+  53 ms after `hex dictation start` returns; the rest is the add-on's poll
+  interval, the click and Meet's own response.
+- Hex does not expose a "dictation started" hook, so the helper tails Hex's live
+  log file. If Hex changes that format, the watcher in `rust/src/watcher.rs`
+  needs updating.
 - Dictations that start while the add-on is not loaded are left alone.
 
 ## Uninstall

@@ -70,10 +70,27 @@ expect "a wrong token is refused" "$code" "403"
 poll 1 0
 expect "idle, in a call, microphone open: nothing to do" "$(desired)" "none"
 
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
+
 hex dictation start >/dev/null
-sleep 1.5
-poll 1 0
-expect "dictating with the microphone open: mute" "$(desired)" "muted"
+t0="$(now_ms)"
+lat=""
+for _ in $(seq 1 100); do
+  poll 1 0
+  if [ "$(desired)" = "muted" ]; then
+    lat=$(( $(now_ms) - t0 ))
+    break
+  fi
+  sleep 0.02
+done
+expect "dictating with the microphone open: mute" "${lat:+muted}" "muted"
+if [ -n "$lat" ] && [ "$lat" -lt 300 ]; then
+  echo "ok   mute requested ${lat}ms after the dictation started"
+  pass=$((pass + 1))
+else
+  echo "FAIL mute request took ${lat:-never}ms (want < 300)"
+  fail=$((fail + 1))
+fi
 
 poll 1 1
 expect "muted and still dictating: stay muted" "$(desired)" "muted"
