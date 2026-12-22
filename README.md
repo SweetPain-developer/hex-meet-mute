@@ -91,11 +91,20 @@ Firefox quits. Three options:
 ./start-firefox.sh
 ```
 
-Launches Firefox with `--marionette` (loopback port 2828) and installs the
-add-on over the Marionette protocol. If Firefox is already running without
-Marionette, quit it first (⌘Q): a running browser cannot be commanded without
-that flag. The Marionette port stays open while that Firefox runs; a normal
-launch closes it and drops the add-on.
+Opens a **dedicated Firefox profile** for calls
+(`~/Library/Application Support/hex-meet-mute/firefox-profile`) in its own
+process with `--marionette`, and installs the add-on over the Marionette
+protocol. Sign in to Google in that window once; it keeps its own session.
+
+Why a separate profile: Firefox started with `--marionette` reports
+`navigator.webdriver = true` to every site in that process, and bot detection
+(Cloudflare, login CAPTCHAs) reads that flag. With this isolation your everyday
+Firefox never gets the flag — open it as usual, and open ChatGPT and anything
+else there. Only sites opened inside the calls Firefox see the automation flag.
+
+The Marionette port stays open on loopback while the calls Firefox runs.
+Signing the add-on on addons.mozilla.org removes the need for any of this: one
+permanent add-on, one normal browser, no second profile.
 
 **B. Manual:**
 
@@ -163,6 +172,7 @@ Logs: `~/Library/Application Support/hex-meet-mute/helper.log`.
 
 | Symptom | Check |
 | --- | --- |
+| A site shows a CAPTCHA / "you look like a robot" | You are browsing inside the calls Firefox (started with `--marionette`, so `navigator.webdriver` is true). Use the everyday Firefox instead |
 | `ext_seen_seconds_ago` grows | The add-on is not loaded: reload the Meet tab, or rerun `./start-firefox.sh` |
 | `ext_in_call: false` with a call open | Meet's UI did not expose the microphone button yet (lobby/in-call only) |
 | `add-on diag: call without a microphone button` | Meet is in a layout without the button (e.g. after a UI change); `findMicButton` in `extension/meet.js` needs updating |

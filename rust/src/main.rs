@@ -25,7 +25,6 @@ const ADDON_ID: &str = "hex-meet-mute@example.invalid";
 const DEFAULT_PORT: u16 = 8799;
 const DEFAULT_MARIONETTE_PORT: u16 = 2828;
 const FIREFOX_APP: &str = "/Applications/Firefox.app";
-const FIREFOX_BINARY: &str = "Firefox.app/Contents/MacOS/firefox";
 
 fn usage() {
     eprintln!(
@@ -214,13 +213,13 @@ fn install_addon(args: &[String]) -> i32 {
     }
 }
 
-fn firefox_running() -> bool {
-    Command::new("pgrep")
-        .args(["-f", FIREFOX_BINARY])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+/// The dictation runs in its own Firefox profile with its own process. Firefox
+/// started with --marionette reports `navigator.webdriver = true` to every
+/// site in that process, which trips bot detection (CAPTCHAs, "you look like a
+/// robot"). Keeping that process away from the everyday profile means daily
+/// browsing never carries the automation flag.
+fn calls_profile_dir() -> PathBuf {
+    state::home_dir().join("Library/Application Support/hex-meet-mute/firefox-profile")
 }
 
 fn port_open(port: u16) -> bool {
@@ -241,21 +240,27 @@ fn start_firefox(args: &[String]) -> i32 {
     };
     let port = options.port.unwrap_or(DEFAULT_MARIONETTE_PORT);
 
-    if firefox_running() {
-        if !port_open(port) {
-            eprintln!(
-                "Firefox is already running without Marionette: quit Firefox (Cmd+Q) and run this again."
-            );
-            return 1;
-        }
-    } else {
+    if !port_open(port) {
+        let profile = calls_profile_dir();
+        let _ = std::fs::create_dir_all(&profile);
+        let profile_arg = profile.to_string_lossy().to_string();
+        // -n starts a new process even when the everyday Firefox is open, and
+        // the separate profile keeps its tabs, logins and state isolated.
         let status = Command::new("open")
-            .args(["-a", FIREFOX_APP, "--args", "--marionette"])
+            .args([
+                "-na",
+                FIREFOX_APP,
+                "--args",
+                "--profile",
+                &profile_arg,
+                "--no-remote",
+                "--marionette",
+            ])
             .status();
         match status {
             Ok(status) if status.success() => {}
             other => {
-                eprintln!("cannot launch Firefox: {other:?}");
+                eprintln!("cannot launch the calls Firefox profile: {other:?}");
                 return 1;
             }
         }
@@ -268,7 +273,8 @@ fn start_firefox(args: &[String]) -> i32 {
 
     match install_over_marionette(port, &options.xpi, false) {
         Ok(()) => {
-            println!("Done: reload the Meet tab (F5) if it was already open.");
+            println!("Done: the add-on lives in the calls Firefox profile (sign in to Google there once).");
+            println!("Your everyday Firefox is never started with --marionette.");
             0
         }
         Err(error) => {
